@@ -31,8 +31,12 @@
 #   git merge refs/heads/upstream
 #   (resolve; for Cargo.lock take main's and let `cargo build` add what's new)
 # then the usual checks and a PR. Push `upstream` to origin only once that PR
-# has landed. The upstream-watch workflow reads the imported release from the
-# branch's head subject.
+# has landed.
+#
+# Only an Apache-2.0 OR MIT release is taken in, the fork's own license: the
+# script refuses any other license named by an SPDX header or Cargo.toml.
+# Upstream v2.0.0 moved to AGPL-3.0-only OR LicenseRef-SEL, so v1.1.0 is the
+# last release this script will import.
 
 import argparse
 import os
@@ -67,6 +71,9 @@ RENAMES = [
 ]
 OLD_NAME = re.compile(r"vandelay", re.I)
 
+# The fork's license, the only one an imported release may carry.
+LICENSES = {"Apache-2.0 OR MIT", "MIT OR Apache-2.0"}
+
 
 def git(*args, capture=True, env=None, check=True):
     r = subprocess.run(["git", *args], capture_output=capture, text=True, env=env)
@@ -88,6 +95,20 @@ def extract(rev, dest, paths=()):
         f.seek(0)
         with tarfile.open(fileobj=f) as tar:
             tar.extractall(dest, filter="tar")
+
+
+def licenses(rev):
+    """Every license `rev` names in an SPDX header or a Cargo.toml."""
+    found = set()
+    spdx = subprocess.run(["git", "grep", "-h", "-o", "-I", r"SPDX-License-Identifier:.*", rev],
+                          capture_output=True, text=True).stdout
+    for line in spdx.splitlines():
+        found.add(line.split(":", 1)[1].strip().rstrip("*/#-> \t").strip())
+    manifests = git("ls-tree", "-r", "--name-only", rev).splitlines()
+    for path in (p for p in manifests if p == "Cargo.toml" or p.endswith("/Cargo.toml")):
+        for m in re.finditer(r'(?m)^license\s*=\s*"([^"]*)"', git("show", f"{rev}:{path}")):
+            found.add(m.group(1).strip())
+    return found
 
 
 def remove(root, rel):
@@ -165,6 +186,11 @@ def main():
         git("fetch", "--no-tags", REMOTE, "+refs/tags/*:refs/upstream-tags/*")
         rev = git("rev-parse", f"{args.ref}^{{commit}}")
     label = args.ref if args.ref.startswith("v") else rev[:7]
+
+    other = sorted(licenses(rev) - LICENSES)
+    if other:
+        sys.exit(f"{label} is not Apache-2.0 OR MIT, so it can't be imported. It names: "
+                 + "; ".join(other))
 
     have = git("rev-parse", "--verify", "--quiet", f"refs/heads/{BRANCH}", check=False)
     if args.first == bool(have):
