@@ -68,12 +68,7 @@ pub fn email_ids(
     let rows = stmt.query_map(params![source_id, EMAIL], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (u, l) = r?;
-        map.insert(u, l);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 #[cfg(test)]

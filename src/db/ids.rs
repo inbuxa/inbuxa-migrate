@@ -51,12 +51,7 @@ pub fn jmap_to_local(
     let rows = stmt.query_map(params![source_id, ty.jmap_name()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (j, l) = r?;
-        map.insert(j, l);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 pub fn delete(

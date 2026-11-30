@@ -86,12 +86,7 @@ pub fn mailbox_folders(
     let rows = stmt.query_map(params![source_id, MAILBOX], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (f, l) = r?;
-        map.insert(f, l);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 pub fn email_uids_in_folder(
@@ -110,12 +105,7 @@ pub fn email_uids_in_folder(
             row.get::<_, i64>(2)?,
         ))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (v, u, l) = r?;
-        map.insert((v, u), l);
-    }
-    Ok(map)
+    rows.map(|r| r.map(|(v, u, l)| ((v, u), l))).collect()
 }
 
 pub fn delete_mailbox(
@@ -175,11 +165,7 @@ pub fn email_uids_at_validity(
     let rows = stmt.query_map(params![source_id, EMAIL, folder, uidvalidity], |row| {
         row.get::<_, u32>(0)
     })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 pub fn folders_with_emails(
@@ -191,11 +177,7 @@ pub fn folders_with_emails(
          WHERE source_id = ?1 AND type_name = ?2",
     )?;
     let rows = stmt.query_map(params![source_id, EMAIL], |row| row.get::<_, String>(0))?;
-    let mut out = HashSet::new();
-    for r in rows {
-        out.insert(r?);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 #[cfg(test)]

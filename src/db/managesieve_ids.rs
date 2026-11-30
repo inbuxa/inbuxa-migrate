@@ -44,12 +44,7 @@ pub fn all_names(
     let rows = stmt.query_map(params![source_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut out = HashMap::new();
-    for r in rows {
-        let (n, l) = r?;
-        out.insert(n, l);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 pub fn delete(conn: &Connection, source_id: i64, name: &str) -> Result<(), rusqlite::Error> {
