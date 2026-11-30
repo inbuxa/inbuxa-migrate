@@ -6,7 +6,7 @@
  */
 
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 
 use super::error::{ImapError, NoError};
 
@@ -569,8 +569,16 @@ impl<'r, R: BufRead> Parser<'r, R> {
         if !self.at_end_of_line() {
             return Err(ImapError::Parse("garbage after literal header".into()));
         }
-        let mut data = vec![0u8; len];
-        self.reader.read_exact(&mut data).map_err(ImapError::Io)?;
+        // The length comes from the server: grow the buffer as bytes arrive
+        // rather than allocating all of it up front.
+        let mut data = Vec::new();
+        (&mut *self.reader)
+            .take(len as u64)
+            .read_to_end(&mut data)
+            .map_err(ImapError::Io)?;
+        if data.len() != len {
+            return Err(ImapError::Io(io::ErrorKind::UnexpectedEof.into()));
+        }
         self.buf.clear();
         self.read_line()?;
         if let Ok(s) = std::str::from_utf8(&data) {
@@ -824,6 +832,16 @@ mod tests {
                 assert_eq!(caps.len(), 11);
             }
             _ => panic!("expected Capability"),
+        }
+    }
+
+    #[test]
+    fn huge_literal_length_is_an_error_not_an_allocation() {
+        let input = b"* 1 FETCH (BODY[] {18446744073709551615}\r\nshort\r\n";
+        let err = parse_response(&mut Cursor::new(&input[..])).unwrap_err();
+        match err {
+            ImapError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("expected an EOF error, got {other:?}"),
         }
     }
 

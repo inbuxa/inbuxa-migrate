@@ -1,10 +1,11 @@
 /*
  * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2026 Coffey Labs LLC <legal@coffeylabs.org>
  *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 
 use super::error::{NoError, SieveError};
 
@@ -184,8 +185,13 @@ fn read_logical_line<R: BufRead>(reader: &mut R) -> Result<Vec<Token>, SieveErro
                         String::from_utf8_lossy(trailing)
                     )));
                 }
-                let mut data = vec![0u8; n];
-                reader.read_exact(&mut data)?;
+                // The size comes from the server: grow the buffer as bytes
+                // arrive rather than allocating all of it up front.
+                let mut data = Vec::new();
+                (&mut *reader).take(n as u64).read_to_end(&mut data)?;
+                if data.len() != n {
+                    return Err(SieveError::Io(io::ErrorKind::UnexpectedEof.into()));
+                }
                 tokens.push(Token::Literal(data));
                 physical.clear();
                 read_physical_line(reader, &mut physical)?;
@@ -538,6 +544,17 @@ mod tests {
         let mut c = cursor(data);
         let err = read_response(&mut c).unwrap_err();
         assert!(matches!(err, SieveError::Parse(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn huge_literal_size_is_an_error_not_an_allocation() {
+        let data = b"{18446744073709551615}\r\nshort\r\nOK\r\n";
+        let mut c = cursor(data);
+        let err = read_response(&mut c).unwrap_err();
+        match err {
+            SieveError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected an EOF error, got {other:?}"),
+        }
     }
 
     #[test]
