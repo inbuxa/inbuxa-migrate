@@ -134,10 +134,17 @@ pub fn parse_response<R: BufRead>(reader: &mut R) -> Result<Response, ImapError>
     parser.parse_response()
 }
 
+/// How deeply parenthesized lists may nest. Parsing recurses once per level,
+/// so a server sending thousands of `(` would otherwise overflow the worker's
+/// stack. Real BODYSTRUCTUREs nest about two levels per multipart level and
+/// stay far below this.
+const MAX_LIST_DEPTH: usize = 256;
+
 struct Parser<'r, R: BufRead> {
     reader: &'r mut R,
     buf: Vec<u8>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'r, R: BufRead> Parser<'r, R> {
@@ -146,6 +153,7 @@ impl<'r, R: BufRead> Parser<'r, R> {
             reader,
             buf: Vec::new(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -589,6 +597,16 @@ impl<'r, R: BufRead> Parser<'r, R> {
     }
 
     fn parse_list(&mut self) -> Result<Value, ImapError> {
+        if self.depth >= MAX_LIST_DEPTH {
+            return Err(ImapError::Parse("list nested too deeply".into()));
+        }
+        self.depth += 1;
+        let list = self.parse_list_items();
+        self.depth -= 1;
+        list
+    }
+
+    fn parse_list_items(&mut self) -> Result<Value, ImapError> {
         self.expect(b'(')?;
         let mut items = Vec::new();
         loop {
@@ -1014,6 +1032,24 @@ mod tests {
             }
             _ => panic!("expected Status"),
         }
+    }
+
+    #[test]
+    fn deeply_nested_list_is_a_parse_error() {
+        let mut input = b"* 1 FETCH (BODYSTRUCTURE ".to_vec();
+        input.extend(std::iter::repeat_n(b'(', 100_000));
+        input.extend_from_slice(b"\r\n");
+        let err = parse_response(&mut Cursor::new(input)).unwrap_err();
+        assert!(matches!(err, ImapError::Parse(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn nested_list_within_the_limit_parses() {
+        let mut input = b"* 1 FETCH (BODYSTRUCTURE ".to_vec();
+        input.extend(std::iter::repeat_n(b'(', 200));
+        input.extend(std::iter::repeat_n(b')', 200));
+        input.extend_from_slice(b")\r\n");
+        parse(&input);
     }
 
     #[test]
