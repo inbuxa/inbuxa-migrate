@@ -1,5 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2026 Coffey Labs LLC <legal@coffeylabs.org>
  *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
@@ -12,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::jmap::http::RetryPolicy;
 
 pub const THROTTLE_BASE: Duration = Duration::from_secs(1);
+/// The longest wait a server's Retry-After can ask for. The header comes from
+/// the server or anything in front of it, and a larger value would hold every
+/// worker for that long (or overflow `Instant` and panic).
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const THROTTLE_LEVEL_CAP: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +52,7 @@ pub fn jmap_method_disposition(error_type: &str, kind: MethodCallKind) -> Dispos
 pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = value.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     let imf_fixdate = time::macros::format_description!(
         "[weekday repr:short], [day] [month repr:short] [year] \
@@ -55,7 +60,10 @@ pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     );
     let parsed = time::PrimitiveDateTime::parse(trimmed, imf_fixdate).ok()?;
     let target: SystemTime = parsed.assume_utc().into();
-    target.duration_since(now).ok()
+    target
+        .duration_since(now)
+        .ok()
+        .map(|d| d.min(MAX_RETRY_AFTER))
 }
 
 thread_local! {
@@ -117,7 +125,9 @@ impl Cooldown {
     }
 
     pub fn arm(&self, delay: Duration) {
-        let target = Instant::now() + delay;
+        let Some(target) = Instant::now().checked_add(delay) else {
+            return;
+        };
         if let Ok(mut guard) = self.until.lock() {
             let extend = guard.map(|cur| target > cur).unwrap_or(true);
             if extend {
@@ -287,6 +297,27 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
         let d = parse_retry_after("Sun, 06 Nov 1994 08:49:47 GMT", now);
         assert_eq!(d, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn retry_after_is_capped() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+        assert_eq!(
+            parse_retry_after("18446744073709551615", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(parse_retry_after("31536000", now), Some(MAX_RETRY_AFTER));
+        assert_eq!(
+            parse_retry_after("Fri, 31 Dec 9999 23:59:59 GMT", now),
+            Some(MAX_RETRY_AFTER)
+        );
+    }
+
+    #[test]
+    fn cooldown_arm_survives_a_huge_delay() {
+        let c = Cooldown::new();
+        c.arm(Duration::MAX);
+        assert!(c.remaining().is_none());
     }
 
     #[test]
