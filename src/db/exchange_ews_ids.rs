@@ -112,11 +112,7 @@ pub fn items_in_folder(
             local_id: row.get(2)?,
         })
     })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 pub fn folders_of_type(
@@ -136,12 +132,7 @@ pub fn folders_of_type(
             local_id: row.get(3)?,
         })
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let f = r?;
-        map.insert(f.item_id.clone(), f);
-    }
-    Ok(map)
+    rows.map(|r| r.map(|f| (f.item_id.clone(), f))).collect()
 }
 
 pub fn get_sync_state(

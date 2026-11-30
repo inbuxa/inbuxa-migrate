@@ -72,12 +72,7 @@ pub fn all_for_type(
     let rows = stmt.query_map(params![source_id, type_name], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (k, v) = r?;
-        map.insert(k, v);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 #[cfg(test)]

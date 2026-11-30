@@ -81,12 +81,8 @@ pub fn ids_of_type(
             local_id: row.get(1)?,
         })
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let row = r?;
-        map.insert(row.graph_id, row.local_id);
-    }
-    Ok(map)
+    rows.map(|r| r.map(|row| (row.graph_id, row.local_id)))
+        .collect()
 }
 
 #[cfg(test)]

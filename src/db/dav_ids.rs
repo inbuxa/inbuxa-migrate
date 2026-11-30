@@ -94,11 +94,7 @@ pub fn items_in_collection(
             local_id: row.get(2)?,
         })
     })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 pub fn collections_of_type(
@@ -113,12 +109,7 @@ pub fn collections_of_type(
     let rows = stmt.query_map(params![source_id, type_name], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
     })?;
-    let mut map = HashMap::new();
-    for r in rows {
-        let (href, id) = r?;
-        map.insert(href, id);
-    }
-    Ok(map)
+    rows.collect()
 }
 
 /// How many server items stand for one local row: a card in two address
