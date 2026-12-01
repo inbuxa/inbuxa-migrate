@@ -82,7 +82,9 @@ fn month_to_num(s: &str) -> Result<u32, Error> {
 
 fn parse_zone(s: &str) -> Result<(char, u32, u32), Error> {
     let s = s.trim();
-    if s.len() != 5 {
+    // The length is in bytes and the slices below are byte ranges, so a
+    // non-ASCII zone from the server must fail here rather than panic there.
+    if s.len() != 5 || !s.is_ascii() {
         return Err(Error::Partial(format!("INTERNALDATE zone {s:?}")));
     }
     let sign = s.as_bytes()[0] as char;
@@ -116,6 +118,14 @@ mod tests {
             );
         }
         assert!(imap_internaldate_to_rfc3339("12-Mai-2025 10:00:00 +0000").is_err());
+    }
+
+    #[test]
+    fn non_ascii_zone_is_an_error_not_a_panic() {
+        // "+1\u{e9}1" is five bytes, with the two-byte character across the
+        // hour/minute split.
+        assert!(imap_internaldate_to_rfc3339("17-Jul-1996 02:44:25 +1\u{e9}1").is_err());
+        assert!(imap_internaldate_to_rfc3339("17-Jul-1996 02:44:25 \u{e9}001").is_err());
     }
 
     #[test]

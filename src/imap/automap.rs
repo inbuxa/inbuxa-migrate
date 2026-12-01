@@ -1,5 +1,6 @@
 /*
  * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2026 Coffey Labs LLC <legal@coffeylabs.org>
  *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
@@ -56,13 +57,11 @@ fn strip_prefix_case_insensitive<'a>(name: &'a str, prefix: &str) -> &'a str {
     if prefix.is_empty() {
         return name;
     }
-    if name.len() < prefix.len() {
-        return name;
-    }
-    if name[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        &name[prefix.len()..]
-    } else {
-        name
+    // The folder name comes from the server: prefix.len() can land inside
+    // a multibyte character, so take the head with get() instead of slicing.
+    match name.get(..prefix.len()) {
+        Some(head) if head.eq_ignore_ascii_case(prefix) => &name[prefix.len()..],
+        _ => name,
     }
 }
 
@@ -116,6 +115,24 @@ mod tests {
 
     fn attrs(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn prefix_ending_inside_a_multibyte_character_does_not_panic() {
+        // "Archive" is a namespace prefix of 7 bytes; byte 7 of "Archivé/Sent"
+        // falls inside the two-byte "é".
+        assert_eq!(
+            strip_prefix_case_insensitive("Archiv\u{e9}/Sent", "Archive"),
+            "Archiv\u{e9}/Sent"
+        );
+        assert_eq!(
+            role_for_folder("Archiv\u{e9}/Sent", &[], "Archive", true),
+            Some("sent")
+        );
+        assert_eq!(
+            strip_prefix_case_insensitive("INBOX.Sent", "inbox."),
+            "Sent"
+        );
     }
 
     #[test]
