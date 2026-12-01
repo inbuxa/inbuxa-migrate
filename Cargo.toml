@@ -52,3 +52,8 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 mockito = "1.7.2"
 tempfile = "3.27.0"
 testcontainers = { version = "0.28", features = ["blocking"] }
+
+[profile.release]
+# Release binaries carry no symbol table (the default release build already
+# has no debug info); saves about 4 MB. Panics still report their message.
+strip = true
