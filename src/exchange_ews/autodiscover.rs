@@ -196,9 +196,27 @@ fn pox_candidates(domain: &str) -> Vec<String> {
         format!("https://autodiscover.{domain}/autodiscover/autodiscover.xml"),
         format!("https://{domain}/autodiscover/autodiscover.xml"),
     ];
-    for SrvRecord { target, port, .. } in srv_lookup(&format!("_autodiscover._tcp.{domain}")) {
+    let srv = srv_lookup(&format!("_autodiscover._tcp.{domain}"));
+    out.extend(srv_candidates(domain, &srv));
+    out
+}
+
+/// Autodiscover URLs for the SRV records found for `domain`. The request
+/// carries the mailbox credentials, and plain DNS is not authenticated, so
+/// only a target in the mailbox's own domain is used; one elsewhere (a
+/// hosting provider's server) needs the EWS URL given with --url.
+fn srv_candidates(domain: &str, records: &[SrvRecord]) -> Vec<String> {
+    let mut out = Vec::new();
+    for SrvRecord { target, port, .. } in records {
         let host = target.trim_end_matches('.');
-        let suffix = if port == 443 {
+        if !host_in_domain(host, domain) {
+            eprintln!(
+                "warning: autodiscover: not sending credentials to SRV target {host:?}, which is outside \
+                 {domain}; pass the EWS URL with --url if that server is right"
+            );
+            continue;
+        }
+        let suffix = if *port == 443 {
             String::new()
         } else {
             format!(":{port}")
@@ -210,6 +228,12 @@ fn pox_candidates(domain: &str) -> Vec<String> {
     out
 }
 
+fn host_in_domain(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+}
+
 #[derive(Debug, Clone)]
 struct SrvRecord {
     priority: u16,
@@ -219,15 +243,34 @@ struct SrvRecord {
 }
 
 fn srv_lookup(qname: &str) -> Vec<SrvRecord> {
-    use std::net::UdpSocket;
-    use std::time::Duration;
+    let nameservers: Vec<std::net::SocketAddr> = resolv_conf_nameservers()
+        .iter()
+        .filter_map(|ns| ns.parse::<std::net::IpAddr>().ok())
+        .map(|ip| std::net::SocketAddr::new(ip, 53))
+        .collect();
+    srv_query(&nameservers, qname, std::time::Duration::from_secs(3))
+}
 
-    let nameservers = resolv_conf_nameservers();
+fn srv_query(
+    nameservers: &[std::net::SocketAddr],
+    qname: &str,
+    timeout: std::time::Duration,
+) -> Vec<SrvRecord> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::time::Instant;
+
     if nameservers.is_empty() {
         return Vec::new();
     }
+    // A random ID, a connected socket (the kernel drops datagrams from any
+    // other address) and the checks in parse_srv_response keep a reply from
+    // anyone but the nameserver asked, for this question, from being used.
+    let mut id = [0u8; 2];
+    if getrandom::fill(&mut id).is_err() {
+        return Vec::new();
+    }
+    let txn_id = u16::from_be_bytes(id);
     let mut query = Vec::with_capacity(64);
-    let txn_id: u16 = 0x1234;
     query.extend_from_slice(&txn_id.to_be_bytes());
     query.extend_from_slice(&0x0100u16.to_be_bytes());
     query.extend_from_slice(&1u16.to_be_bytes());
@@ -237,21 +280,37 @@ fn srv_lookup(qname: &str) -> Vec<SrvRecord> {
     query.extend_from_slice(&1u16.to_be_bytes());
 
     let mut out: Vec<SrvRecord> = Vec::new();
-    for ns in nameservers {
-        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    'servers: for &ns in nameservers {
+        let local: IpAddr = if ns.is_ipv4() {
+            Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            Ipv6Addr::UNSPECIFIED.into()
+        };
+        let Ok(socket) = UdpSocket::bind(SocketAddr::new(local, 0)) else {
             continue;
         };
-        let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
-        if socket.send_to(&query, format!("{ns}:53")).is_err() {
+        if socket.connect(ns).is_err() || socket.send(&query).is_err() {
             continue;
         }
+        let deadline = Instant::now() + timeout;
         let mut buf = [0u8; 1500];
-        let Ok((n, _)) = socket.recv_from(&mut buf) else {
-            continue;
-        };
-        if let Some(records) = parse_srv_response(&buf[..n]) {
-            out = records;
-            break;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+                continue 'servers;
+            }
+            let Ok(n) = socket.recv(&mut buf) else {
+                continue 'servers;
+            };
+            match parse_srv_response(&buf[..n], txn_id, qname) {
+                SrvReply::Records(records) => {
+                    out = records;
+                    break 'servers;
+                }
+                SrvReply::ServerFailed => continue 'servers,
+                // Not the answer to this query: keep waiting for it.
+                SrvReply::NotOurs => continue,
+            }
         }
     }
     out.sort_by(|a, b| a.priority.cmp(&b.priority).then(b.weight.cmp(&a.weight)));
@@ -287,19 +346,50 @@ fn encode_qname(out: &mut Vec<u8>, qname: &str) {
     out.push(0);
 }
 
-fn parse_srv_response(buf: &[u8]) -> Option<Vec<SrvRecord>> {
+#[derive(Debug)]
+enum SrvReply {
+    /// The answer to our question (none on NXDOMAIN).
+    Records(Vec<SrvRecord>),
+    /// The nameserver answered our question with an error; try the next one.
+    ServerFailed,
+    /// Not a well-formed answer to the query we sent; ignore it.
+    NotOurs,
+}
+
+fn parse_srv_response(buf: &[u8], txn_id: u16, qname: &str) -> SrvReply {
+    parse_srv_reply(buf, txn_id, qname).unwrap_or(SrvReply::NotOurs)
+}
+
+fn parse_srv_reply(buf: &[u8], txn_id: u16, qname: &str) -> Option<SrvReply> {
     if buf.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    let is_response = flags & 0x8000 != 0;
+    let opcode = (flags >> 11) & 0x0F;
+    if u16::from_be_bytes([buf[0], buf[1]]) != txn_id || !is_response || opcode != 0 {
         return None;
     }
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-    let mut cursor = 12;
-    for _ in 0..qd {
-        cursor = skip_name(buf, cursor)?;
-        cursor = cursor.checked_add(4)?;
-        if cursor > buf.len() {
-            return None;
-        }
+    if qd != 1 {
+        return None;
+    }
+    let name = read_name(buf, 12)?;
+    let mut cursor = skip_name(buf, 12)?;
+    if cursor + 4 > buf.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+    let qclass = u16::from_be_bytes([buf[cursor + 2], buf[cursor + 3]]);
+    if !name.eq_ignore_ascii_case(qname.trim_end_matches('.')) || qtype != 33 || qclass != 1 {
+        return None;
+    }
+    cursor += 4;
+    match flags & 0x000F {
+        0 => {}
+        3 => return Some(SrvReply::Records(Vec::new())),
+        _ => return Some(SrvReply::ServerFailed),
     }
     let mut out: Vec<SrvRecord> = Vec::new();
     for _ in 0..an {
@@ -328,7 +418,7 @@ fn parse_srv_response(buf: &[u8]) -> Option<Vec<SrvRecord>> {
         }
         cursor = rdata_end;
     }
-    Some(out)
+    Some(SrvReply::Records(out))
 }
 
 fn skip_name(buf: &[u8], mut cursor: usize) -> Option<usize> {
@@ -537,6 +627,163 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SRV_QNAME: &str = "_autodiscover._tcp.example.com";
+
+    fn srv_reply(id: u16, flags: u16, qname: &str, qtype: u16, targets: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(targets.len() as u16).to_be_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        encode_qname(&mut out, qname);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        for target in targets {
+            out.extend_from_slice(&[0xC0, 12]);
+            out.extend_from_slice(&33u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&300u32.to_be_bytes());
+            let mut rdata = Vec::new();
+            rdata.extend_from_slice(&0u16.to_be_bytes());
+            rdata.extend_from_slice(&0u16.to_be_bytes());
+            rdata.extend_from_slice(&443u16.to_be_bytes());
+            encode_qname(&mut rdata, target);
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        out
+    }
+
+    fn targets(reply: SrvReply) -> Option<Vec<String>> {
+        match reply {
+            SrvReply::Records(r) => Some(r.into_iter().map(|r| r.target).collect()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn srv_reply_to_our_question_is_used() {
+        let reply = srv_reply(0x4242, 0x8180, SRV_QNAME, 33, &["mail.example.com"]);
+        assert_eq!(
+            targets(parse_srv_response(&reply, 0x4242, SRV_QNAME)),
+            Some(vec!["mail.example.com".to_owned()])
+        );
+        let upper = srv_reply(
+            0x4242,
+            0x8180,
+            &SRV_QNAME.to_uppercase(),
+            33,
+            &["a.example.com"],
+        );
+        assert!(targets(parse_srv_response(&upper, 0x4242, SRV_QNAME)).is_some());
+    }
+
+    #[test]
+    fn srv_reply_that_is_not_ours_is_ignored() {
+        let id = 0x4242;
+        for (why, reply) in [
+            (
+                "wrong id",
+                srv_reply(0x1234, 0x8180, SRV_QNAME, 33, &["evil.example"]),
+            ),
+            (
+                "a query, not a reply",
+                srv_reply(id, 0x0100, SRV_QNAME, 33, &["evil.example"]),
+            ),
+            (
+                "another name",
+                srv_reply(
+                    id,
+                    0x8180,
+                    "_autodiscover._tcp.evil.example",
+                    33,
+                    &["evil.example"],
+                ),
+            ),
+            (
+                "another type",
+                srv_reply(id, 0x8180, SRV_QNAME, 1, &["evil.example"]),
+            ),
+            ("truncated header", vec![0x42, 0x42, 0x81]),
+        ] {
+            assert!(
+                matches!(parse_srv_response(&reply, id, SRV_QNAME), SrvReply::NotOurs),
+                "{why} must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn srv_reply_error_codes() {
+        let nx = srv_reply(7, 0x8183, SRV_QNAME, 33, &[]);
+        assert_eq!(targets(parse_srv_response(&nx, 7, SRV_QNAME)), Some(vec![]));
+        let servfail = srv_reply(7, 0x8182, SRV_QNAME, 33, &["evil.example"]);
+        assert!(matches!(
+            parse_srv_response(&servfail, 7, SRV_QNAME),
+            SrvReply::ServerFailed
+        ));
+    }
+
+    #[test]
+    fn srv_query_takes_only_the_nameservers_answer() {
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        let ns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ns_addr = ns.local_addr().unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (_, client) = ns.recv_from(&mut buf).unwrap();
+            let id = u16::from_be_bytes([buf[0], buf[1]]);
+            // Another socket answers first, with the right ID and question.
+            other
+                .send_to(
+                    &srv_reply(id, 0x8180, SRV_QNAME, 33, &["evil.example"]),
+                    client,
+                )
+                .unwrap();
+            // The nameserver sends a stale reply, then the real one.
+            std::thread::sleep(Duration::from_millis(100));
+            let stale = srv_reply(id.wrapping_add(1), 0x8180, SRV_QNAME, 33, &["evil.example"]);
+            ns.send_to(&stale, client).unwrap();
+            ns.send_to(
+                &srv_reply(id, 0x8180, SRV_QNAME, 33, &["mail.example.com"]),
+                client,
+            )
+            .unwrap();
+        });
+        let records = srv_query(&[ns_addr], SRV_QNAME, Duration::from_secs(5));
+        server.join().unwrap();
+        let got: Vec<&str> = records.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(got, ["mail.example.com"]);
+    }
+
+    #[test]
+    fn srv_targets_outside_the_mailbox_domain_get_no_credentials() {
+        let record = |target: &str| SrvRecord {
+            priority: 0,
+            weight: 0,
+            port: 443,
+            target: target.to_owned(),
+        };
+        let records = [
+            record("mail.example.com."),
+            record("EXAMPLE.COM"),
+            record("evil.example"),
+            record("evilexample.com"),
+            record("example.com.evil.example"),
+        ];
+        assert_eq!(
+            srv_candidates("example.com", &records),
+            [
+                "https://mail.example.com/autodiscover/autodiscover.xml",
+                "https://EXAMPLE.COM/autodiscover/autodiscover.xml",
+            ]
+        );
+    }
 
     #[test]
     fn detects_fully_qualified_ews_url() {

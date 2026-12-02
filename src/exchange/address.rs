@@ -34,7 +34,11 @@ fn normalise(raw: &str) -> Option<String> {
         value = value[open + 1..close].trim();
     }
     for prefix in ["mailto:", "smtp:"] {
-        if value.len() > prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if value.len() > prefix.len()
+            && value
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
             value = value[prefix.len()..].trim();
         }
     }
@@ -166,6 +170,21 @@ mod tests {
             "user.@example.com",
             "us..er@example.com",
             "üser@example.com",
+        ] {
+            assert!(as_smtp_address(bad).is_none(), "must reject {bad:?}");
+            assert!(extract_smtp_address(bad).is_none(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_where_a_prefix_would_end_is_rejected_not_a_panic() {
+        // A multi-byte character straddling byte 5 ("smtp:") or 7 ("mailto:")
+        // must not split a UTF-8 sequence.
+        for bad in [
+            "smt\u{20ac}x",
+            "mailt\u{20ac}x",
+            "SMT\u{20ac}@example.com",
+            "<mai\u{e9}to:x>",
         ] {
             assert!(as_smtp_address(bad).is_none(), "must reject {bad:?}");
             assert!(extract_smtp_address(bad).is_none(), "must reject {bad:?}");
