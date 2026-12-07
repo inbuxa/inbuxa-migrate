@@ -7,6 +7,35 @@ candidates before a series ships (`27.1-rc.1`). The tag is the version with a
 
 ## [Unreleased]
 
+## [27.1-rc.17]
+
+The seventeenth release candidate of the 27.1 series: fixes from the 27.1
+freeze review.
+
+### Fixed
+- EWS autodiscover: when it falls back on the `_autodiscover._tcp` SRV
+  record, it uses only a reply from the nameserver it asked that answers the
+  question it asked, and IPv6 nameservers in `resolv.conf` work. The
+  mailbox credentials go only to an SRV target in the mailbox's domain or a
+  host under it. (#111)
+- HTTP: a `Retry-After` longer than 15 minutes counts as 15 minutes, in the
+  JMAP, DAV, EWS and Graph clients. (#100)
+- IMAP and ManageSieve: a literal is read as it arrives instead of into a
+  buffer of the size the server announced, and IMAP response lists may nest
+  256 deep. (#101, #102)
+- No longer panics: IMAP on a non-ASCII time zone or folder-name prefix,
+  and Exchange on a non-ASCII attendee or organizer address. (#104, #111)
+
+### Changed
+- Release binaries leave out the symbol table, about 4 MB smaller. (#106)
+- Dependency updates: tokio 1.53.3, rustix 1.1.6, jiff 0.2.46. (#108, #110)
+
+### Before you upgrade
+- A migration whose EWS server was found through an SRV record naming a
+  host outside the mailbox's domain, such as a hosting provider's server,
+  now skips it with a warning that names it. Give that server's EWS URL with
+  `--url`.
+
 ## [27.1-rc.16]
 
 The sixteenth release candidate of the 27.1 series: a security fix for

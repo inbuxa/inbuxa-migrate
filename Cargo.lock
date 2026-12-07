@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "inbuxa-migrate"
-version = "27.1.0-rc.16"
+version = "27.1.0-rc.17"
 dependencies = [
  "aws-lc-rs",
  "blake3",
