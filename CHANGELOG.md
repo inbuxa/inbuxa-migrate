@@ -7,6 +7,13 @@ candidates before a series ships (`27.1-rc.1`). The tag is the version with a
 
 ## [Unreleased]
 
+## [27.1-rc.18]
+
+The eighteenth release candidate of the 27.1 series: a dependency update.
+
+### Changed
+- Dependencies: serde_json 1.0.157. (#113)
+
 ## [27.1-rc.17]
 
 The seventeenth release candidate of the 27.1 series: fixes from the 27.1
